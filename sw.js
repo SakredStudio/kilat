@@ -2,9 +2,10 @@
 // Cache-first shell: installed phones only pick up a new release when this name changes.
 // BUMP THIS ON EVERY DEPLOY (v3 = language switch; v4 = v2/v3 feature release 2026-10-25;
 // v9 = Bonrapi rename + new icon set 2026-11-05; v10 = reviewer access code, lib/reviewer.js;
-// v11 = 1.3 word-of-mouth release: link page footer, receipt QR, counter poster, nudges).
+// v11 = 1.3 word-of-mouth release: link page footer, receipt QR, counter poster, nudges;
+// v12 = 2026-11-26 anonymous Pulse counts, pulse.js).
 // The 'kilat-' prefix is plumbing and stays.
-const CACHE_NAME = 'kilat-shell-v11';
+const CACHE_NAME = 'kilat-shell-v12';
 
 const PRECACHE_ASSETS = [
   './',
@@ -12,6 +13,7 @@ const PRECACHE_ASSETS = [
   './privacy.html',
   './styles.css',
   './app.js',
+  './pulse.js',
   './manifest.webmanifest',
   './i18n/id.json',
   './i18n/en.json',

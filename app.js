@@ -3252,6 +3252,8 @@ function bindEvents(selectedCustomer, lang) {
       uiState.activeSheet = null;
       const newest = isSupplierBook() ? null : wb().payments[wb().payments.length - 1];
       uiState.lastPaymentId = newest ? newest.id : null;
+      // Anonymous Pulse count (2026-11-26): only the event name is sent, never the customer or amount. Demo customers (c1, c2...) never count.
+      if (!/^c\d+$/.test(String(selectedCustomer.id))) { try { window.sakredPulse && window.sakredPulse.track('payment_recorded'); } catch (_) { /* never breaks the app */ } }
       showUndoToast(t(lang, 'undo_toast_payment'));
       renderApp();
     });
