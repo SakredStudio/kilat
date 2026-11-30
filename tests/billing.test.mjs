@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, formatPrice, PRO_SKU, PRO_PRICE_FALLBACK } from '../lib/billing.js';
+import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, acknowledgeOwned, formatPrice, PRO_SKU, PRO_PRICE_FALLBACK, PLAY_PACKAGE } from '../lib/billing.js';
+import { ACK_URL } from '../lib/play-ack.js';
+
+function fakeServer(answer = { ok: true }) {
+  const calls = [];
+  const fetchImpl = async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: answer.ok, json: async () => answer }; };
+  return { calls, fetchImpl };
+}
+function memStorage() { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)) }; }
 
 function fakeWindow({ purchases = [], showResult = 'ok' } = {}) {
   const completed = [];
@@ -26,14 +34,43 @@ test('billing: unavailable outside the Play TWA (no window / no bridge)', async 
   await assert.rejects(buyPro({}), (e) => e.code === 'unavailable');
 });
 
-test('billing: IDR price from Play formats as Rp29.000; restore; buy acknowledges with complete(success)', async () => {
+test('billing: IDR price from Play formats as Rp29.000; restore; buy confirms with our server, then complete(success)', async () => {
   const { win, completed } = fakeWindow({ purchases: [{ itemId: PRO_SKU, purchaseToken: 'x' }] });
+  const server = fakeServer();
   assert.equal(await isPlayBillingAvailable(win), true);
   assert.equal(await getProPrice(win), 'Rp29.000');
   assert.equal(formatPrice({ currency: 'IDR', value: '1250000' }), 'Rp1.250.000');
   assert.equal(await hasProPurchase(win), true);
-  assert.equal(await buyPro(win), true);
+  assert.equal(await buyPro(win, { fetchImpl: server.fetchImpl, storage: memStorage() }), true);
   assert.deepEqual(completed, ['success']);
+  assert.equal(server.calls[0].url, ACK_URL);
+  assert.deepEqual(server.calls[0].body, { pkg: PLAY_PACKAGE, sku: PRO_SKU, token: 'tok_' + PRO_SKU });
+});
+
+test('billing: a failed confirmation never blocks the buyer', async () => {
+  const { win, completed } = fakeWindow();
+  const down = async () => { throw new Error('offline'); };
+  assert.equal(await buyPro(win, { fetchImpl: down, storage: memStorage() }), true);
+  assert.deepEqual(completed, ['success']);
+});
+
+test('billing: owned purchases are confirmed once; a "no" from the server is asked again next start', async () => {
+  const { win } = fakeWindow({ purchases: [{ itemId: PRO_SKU, purchaseToken: 'tokA' }, { itemId: 'other_sku', purchaseToken: 'tokB' }] });
+  const storage = memStorage();
+  const no = fakeServer({ ok: false, error: 'play_api_error' });
+  assert.equal(await acknowledgeOwned(win, { fetchImpl: no.fetchImpl, storage }), 0);
+  const yes = fakeServer();
+  assert.equal(await acknowledgeOwned(win, { fetchImpl: yes.fetchImpl, storage }), 1);
+  assert.deepEqual(yes.calls.map((c) => c.body.token), ['tokA']);
+  const again = fakeServer();
+  assert.equal(await acknowledgeOwned(win, { fetchImpl: again.fetchImpl, storage }), 0);
+  assert.equal(again.calls.length, 0);
+  assert.equal(await acknowledgeOwned({}, { fetchImpl: again.fetchImpl, storage }), 0);
+});
+
+test('billing: a bridge that does not return our product cannot sell', async () => {
+  const win = { getDigitalGoodsService: async () => ({ getDetails: async () => [], listPurchases: async () => [] }), PaymentRequest: class {} };
+  assert.equal(await isPlayBillingAvailable(win), false);
 });
 
 test('billing: user cancel surfaces as code "cancelled"', async () => {

@@ -1,6 +1,6 @@
 // Bonrapi — Main Application Controller (P0–P5)
 import { registerTranslations, t } from './lib/i18n.js';
-import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, PRO_PRICE_FALLBACK } from './lib/billing.js';
+import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, acknowledgeOwned, PRO_PRICE_FALLBACK } from './lib/billing.js';
 import { isReviewerCode } from './lib/reviewer.js';
 import { setDateLang, rp, avatarInitials, formatDateId } from './lib/format.js';
 import { formatLocalPhone as fmtPhone } from './lib/phone.js';
@@ -3345,6 +3345,7 @@ function bindEvents(selectedCustomer, lang) {
       renderApp();
       const owned = await hasProPurchase();
       if (owned) {
+        acknowledgeOwned().catch(() => 0);
         appState = updateSettings(appState, { isPro: true });
         uiState.billingNotice = t(lang, 'pro_active');
       } else {
@@ -3503,6 +3504,9 @@ export async function initApp() {
   } catch {
     /* billing is optional */
   }
+  // Confirm any Pro purchase Google has not been told about yet (else Google refunds it after 3 days).
+  // Off the Play app there is no billing service and this does nothing.
+  acknowledgeOwned().catch(() => 0);
 
   // The ledger lives only on this phone: once it is a real shop's book, ask Chrome not to clear it
   // when storage runs low. Not on a first visit (that is often someone who just tapped a link).

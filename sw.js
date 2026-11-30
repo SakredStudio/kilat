@@ -5,7 +5,7 @@
 // v11 = 1.3 word-of-mouth release: link page footer, receipt QR, counter poster, nudges;
 // v12 = 2026-11-26 anonymous Pulse counts, pulse.js).
 // The 'kilat-' prefix is plumbing and stays.
-const CACHE_NAME = 'kilat-shell-v12';
+const CACHE_NAME = 'kilat-shell-v13';
 
 const PRECACHE_ASSETS = [
   './',
@@ -19,6 +19,7 @@ const PRECACHE_ASSETS = [
   './i18n/en.json',
   './lib/i18n.js',
   './lib/billing.js',
+  './lib/play-ack.js',
   './lib/reviewer.js',
   './lib/format.js',
   './lib/phone.js',
