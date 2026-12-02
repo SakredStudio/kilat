@@ -87,3 +87,71 @@ test('receipt-card: drawReceiptToCanvas renders 1080x1350 with name, amount, sta
   assert.ok(canvas.texts.includes('LUNAS ✅'));
   assert.ok(canvas.texts.includes(WATERMARK_TEXT));
 });
+
+test('receipt-card: historical LUNAS receipt ignores debts dated after that payment', () => {
+  const st = mem();
+  let s = addCustomer(createInitialState(), { id: 'c1', name: 'Pak Slamet', phone: '0819' }, st);
+  s = addDebt(s, { customerId: 'c1', amountIdr: 200000, date: '2026-10-01', note: 'Beras' }, st);
+  s = addPayment(s, { id: 'p1', customerId: 'c1', amountIdr: 200000, date: '2026-10-10', note: 'Lunas' }, st);
+  // Newer debt added later must NOT corrupt the older LUNAS receipt
+  s = addDebt(s, { customerId: 'c1', amountIdr: 150000, date: '2026-10-18', note: 'Belanja baru' }, st);
+
+  const oldReceipt = buildReceiptModel(s, { customerId: 'c1', paymentId: 'p1' }, '2026-10-24');
+  assert.equal(oldReceipt.remaining, 0);
+  assert.equal(oldReceipt.isLunas, true);
+  assert.equal(oldReceipt.totalDebt, 200000);
+  assert.equal(oldReceipt.currentBalance, 150000);
+  assert.ok(oldReceipt.shareText.includes('*LUNAS*'));
+});
+
+test('receipt-card: store stamps ISO createdAt on new debts and payments; same-day receipts stay ordered', async () => {
+  const st = mem();
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+  let s = addCustomer(createInitialState(), { id: 'c1', name: 'Bu Dewi', phone: '0814', initialDebtIdr: 100000, date: '2026-10-10' }, st);
+  await tick();
+  s = addDebt(s, { customerId: 'c1', amountIdr: 100000, date: '2026-10-10', note: 'Tambahan pagi' }, st);
+  await tick();
+  s = addPayment(s, { id: 'p1', customerId: 'c1', amountIdr: 80000, date: '2026-10-10', note: 'Cicil 1' }, st);
+  await tick();
+  s = addPayment(s, { id: 'p2', customerId: 'c1', amountIdr: 120000, date: '2026-10-10', note: 'Pelunasan' }, st);
+  await tick();
+  // Same-day debt recorded AFTER p2 must not turn p2 into an unpaid receipt
+  s = addDebt(s, { customerId: 'c1', amountIdr: 50000, date: '2026-10-10', note: 'Bon sore' }, st);
+
+  const book = s.books[0];
+  assert.ok(book.debts.every((d) => /^\d{4}-\d{2}-\d{2}T/.test(d.createdAt)), 'every new debt has ISO createdAt');
+  assert.ok(book.payments.every((p) => /^\d{4}-\d{2}-\d{2}T/.test(p.createdAt)), 'every new payment has ISO createdAt');
+
+  const r1 = buildReceiptModel(s, { customerId: 'c1', paymentId: 'p1' }, '2026-10-10');
+  assert.equal(r1.remaining, 120000);
+  assert.equal(r1.isLunas, false);
+
+  const r2 = buildReceiptModel(s, { customerId: 'c1', paymentId: 'p2' }, '2026-10-10');
+  assert.equal(r2.remaining, 0);
+  assert.equal(r2.isLunas, true);
+  assert.equal(r2.currentBalance, 50000);
+});
+
+test('receipt-card: backdated payment before every bon shows today balance, never false LUNAS', () => {
+  const st = mem();
+  let s = addCustomer(createInitialState(), { id: 'c1', name: 'Pak Anton', phone: '0815' }, st);
+  s = addDebt(s, { customerId: 'c1', amountIdr: 200000, date: '2026-10-10', note: 'Beras' }, st);
+  s = addPayment(s, { id: 'p_back', customerId: 'c1', amountIdr: 50000, date: '2026-10-05', note: 'Salah tanggal' }, st);
+
+  const m = buildReceiptModel(s, { customerId: 'c1', paymentId: 'p_back' }, '2026-10-12');
+  assert.equal(m.remaining, 150000);
+  assert.equal(m.isLunas, false);
+  assert.ok(!m.shareText.includes('*LUNAS*'));
+});
+
+test('receipt-card: a payment backdated between two bons never says LUNAS while money is owed', () => {
+  const storage = mem();
+  let s = createInitialState();
+  s = addCustomer(s, { id: 'cb', name: 'Bu Tini' }, storage);
+  s = addDebt(s, { customerId: 'cb', amountIdr: 50000, date: '2026-10-01' }, storage);
+  s = addDebt(s, { customerId: 'cb', amountIdr: 150000, date: '2026-10-10' }, storage);
+  s = addPayment(s, { id: 'pb', customerId: 'cb', amountIdr: 100000, date: '2026-10-05' }, storage);
+  const m = buildReceiptModel(s, { customerId: 'cb', paymentId: 'pb' }, '2026-10-12');
+  assert.equal(m.remaining, 100000);
+  assert.equal(m.isLunas, false);
+});

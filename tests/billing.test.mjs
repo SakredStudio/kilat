@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, acknowledgeOwned, formatPrice, PRO_SKU, PRO_PRICE_FALLBACK, PLAY_PACKAGE } from '../lib/billing.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, acknowledgeOwned, formatPrice, PRO_SKU, PLAY_PACKAGE } from '../lib/billing.js';
 import { ACK_URL } from '../lib/play-ack.js';
+
+const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function fakeServer(answer = { ok: true }) {
   const calls = [];
@@ -29,9 +34,34 @@ function fakeWindow({ purchases = [], showResult = 'ok' } = {}) {
 test('billing: unavailable outside the Play TWA (no window / no bridge)', async () => {
   assert.equal(await isPlayBillingAvailable(null), false);
   assert.equal(await isPlayBillingAvailable({}), false);
-  assert.equal(await getProPrice({}), PRO_PRICE_FALLBACK);
+  assert.equal(await getProPrice(null), null);
+  assert.equal(await getProPrice({}), null);
   assert.equal(await hasProPurchase({}), false);
   await assert.rejects(buyPro({}), (e) => e.code === 'unavailable');
+});
+
+test('billing: getProPrice returns null when Play returns no price or getDetails rejects, and no hard-coded Pro price exists in app', async () => {
+  const noPriceWin = {
+    getDigitalGoodsService: async () => ({
+      getDetails: async () => [{ itemId: PRO_SKU }],
+      listPurchases: async () => []
+    })
+  };
+  assert.equal(await getProPrice(noPriceWin), null);
+  const rejectingWin = {
+    getDigitalGoodsService: async () => ({
+      getDetails: async () => { throw new Error('play unavailable'); },
+      listPurchases: async () => []
+    })
+  };
+  assert.equal(await getProPrice(rejectingWin), null);
+
+  for (const rel of ['app.js', 'lib/billing.js', 'i18n/en.json', 'i18n/id.json']) {
+    const raw = fs.readFileSync(path.join(APP, rel), 'utf8');
+    const codeOnly = rel.endsWith('.json') ? raw : raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '');
+    assert.ok(!raw.includes('PRO_PRICE_FALLBACK'), `PRO_PRICE_FALLBACK found in ${rel}`);
+    assert.ok(!/Rp\s?(?:29|39)\.000/.test(codeOnly), `hard-coded Pro price found in ${rel}`);
+  }
 });
 
 test('billing: IDR price from Play formats as Rp29.000; restore; buy confirms with our server, then complete(success)', async () => {

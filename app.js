@@ -1,6 +1,6 @@
 // Bonrapi — Main Application Controller (P0–P5)
 import { registerTranslations, t } from './lib/i18n.js';
-import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, acknowledgeOwned, PRO_PRICE_FALLBACK } from './lib/billing.js';
+import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, acknowledgeOwned } from './lib/billing.js';
 import { isReviewerCode } from './lib/reviewer.js';
 import { setDateLang, rp, avatarInitials, formatDateId } from './lib/format.js';
 import { formatLocalPhone as fmtPhone } from './lib/phone.js';
@@ -11,6 +11,13 @@ import {
   updateWarung,
   updateSettings,
   canAddCustomer,
+  canAddSupplier,
+  FREE_CUSTOMER_LIMIT,
+  FREE_SUPPLIER_LIMIT,
+  FREE_BROADCAST_DAILY_LIMIT,
+  getBroadcastDailyCount,
+  canSendBroadcast,
+  recordBroadcastSend,
   addCustomer,
   addDebt,
   addPayment,
@@ -65,6 +72,7 @@ import {
   shareOrDownloadCard
 } from './lib/share-card.js';
 import { buildReceiptModel, drawReceiptToCanvas, shareOrDownloadReceipt } from './lib/receipt-card.js';
+import { buildRekapModel, drawRekapToCanvas, shareOrDownloadRekap, shiftMonthKey } from './lib/rekap-card.js';
 import { loadBrandMark } from './lib/canvas-share.js';
 import { resizeImageFile, putPhoto, deletePhoto, getAllPhotos, clearPhotos, importPhotos, PHOTO_MAX_PX, QRIS_MAX_PX } from './lib/photos.js';
 import { qrisKey, withQrisLine, buildQrisSharePayload, shareReminderWithQris } from './lib/qris.js';
@@ -76,6 +84,30 @@ export const FEEDBACK_EMAIL = 'sakredfamily@gmail.com';
 
 let appState = null;
 let undoTimer = null;
+/** Buy-button text. The price is the one Google Play returned; without it the button names no figure. */
+function proBuyLabel(lang) {
+  return uiState.proPrice ? t(lang, 'pro_buy_btn', { price: uiState.proPrice }) : t(lang, 'pro_buy_btn_noprice');
+}
+
+/** A save that did not happen always says why, on the field: an amount we could not read, or a storage problem. */
+function showSaveError(inputEl, err) {
+  const lang = appState.settings.lang;
+  const message = t(lang, err instanceof RangeError ? 'amount_invalid' : 'save_failed');
+  if (inputEl && typeof inputEl.setCustomValidity === 'function') {
+    inputEl.setCustomValidity(message);
+    // The message must never lock the form: typing clears it, and so does any tap inside the form (a quick-amount
+    // chip, the fill-balance button, or Save itself; the tap is handled before the form is checked again).
+    const clear = () => inputEl.setCustomValidity('');
+    inputEl.addEventListener('input', clear, { once: true });
+    if (inputEl.form) inputEl.form.addEventListener('pointerdown', clear, { capture: true, once: true });
+    if (inputEl.form) inputEl.form.addEventListener('click', clear, { capture: true, once: true });
+    inputEl.focus();
+    if (typeof inputEl.reportValidity === 'function') inputEl.reportValidity();
+  } else if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+    window.alert(message);
+  }
+}
+
 function localIsoDate(d) {
   const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, '0'), day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
@@ -97,7 +129,7 @@ let uiState = {
   billingNotice: '',
   reviewerEntry: false, // Pro sheet: reviewer-code input revealed
   reviewerBusy: false,
-  proPrice: PRO_PRICE_FALLBACK,
+  proPrice: null, // only ever the price Google Play returned
   broadcast: { index: 0, sentIds: [], tone: 'sopan' },
   lastPaymentId: null, // payment just recorded -> "Kirim bukti" banner on detail
   receiptPaymentId: null, // payment shown on the receipt screen
@@ -108,8 +140,26 @@ let uiState = {
   attachQris: false, // reminder screen: "+ lampirkan QRIS" toggle
   inPlayApp: false, // running inside the Play-installed app (TWA), not a browser tab
   storagePersisted: null, // navigator.storage.persist() result: true / false / null (unknown)
-  signImage: null // { src, img } decoded QRIS picture for the counter sign
+  signImage: null, // { src, img } decoded QRIS picture for the counter sign
+  rekapMonth: null // 'YYYY-MM' shown on the Monthly Rekap screen
 };
+
+/** Safe non-blocking funnel Pulse event tracker. */
+function trackPulse(eventName) {
+  try {
+    if (typeof window !== 'undefined' && window.sakredPulse && typeof window.sakredPulse.track === 'function') {
+      window.sakredPulse.track(eventName);
+    }
+  } catch (_) { /* never breaks the app */ }
+}
+
+/** Open the Pro Gate sheet consistently and record a paywall_view funnel event. */
+function openProGate() {
+  uiState.billingNotice = '';
+  uiState.activeSheet = 'proGate';
+  trackPulse('paywall_view');
+  renderApp();
+}
 
 /** Signature options for one message surface: free always signs, Pro may switch it off. */
 function shareOpts(surface) {
@@ -335,7 +385,6 @@ function renderSetupScreen(lang) {
   return `
     <div class="screen-body" data-screen="setup">
       <header class="hero-header">
-        <div class="step-badge">${escapeHtml(t(lang, 'setup_step_badge'))}</div>
         <h1 class="hero-title">${escapeHtml(t(lang, 'setup_title'))}</h1>
         <p class="hero-subtitle">${escapeHtml(t(lang, 'setup_subtitle'))}</p>
       </header>
@@ -441,14 +490,45 @@ function renderNudgeCard(lang) {
     </div>`;
 }
 
-function renderCustomerListScreen(lang, ledger) {
-  const w = wb().warung;
+function renderCustomerListResults(lang, ledger) {
   const filtered = filterCustomers(ledger.customers, {
     search: uiState.searchQuery,
     riskFilter: uiState.riskFilter
   });
-
   const broadcastCount = isSupplierBook() ? 0 : buildBroadcastQueue(ledger.customers, bookReminders()).length;
+
+  return `
+    ${
+      broadcastCount > 0 && !uiState.searchQuery && uiState.riskFilter === 'Semua'
+        ? `<div style="padding:12px 16px 0;">
+             <button type="button" id="btn-open-broadcast" class="btn-primary btn-wa" style="font-size:14px;">
+               📣 ${escapeHtml(t(lang, 'list_broadcast_btn', { count: broadcastCount }))}
+             </button>
+           </div>`
+        : ''
+    }
+    ${renderNudgeCard(lang)}
+    ${renderDueTodaySection(lang, ledger)}
+
+    <div style="flex:1; padding:10px 16px 18px; display:flex; flex-direction:column; gap:8px;">
+      ${
+        filtered.length === 0
+          ? `<div style="text-align:center; padding:32px 16px; color:var(--text3);">
+               <p style="font-size:14px; margin-bottom:12px;">${escapeHtml(bk(lang, 'empty_customers'))}</p>
+               ${
+                 !isSupplierBook() && wb().customers.length === 0
+                   ? `<button type="button" id="btn-seed-demo-empty" class="btn-secondary">${escapeHtml(t(lang, 'empty_customers_cta'))}</button>`
+                   : ''
+               }
+             </div>`
+          : filtered.map((c) => renderCustomerRow(lang, c)).join('')
+      }
+    </div>
+  `;
+}
+
+function renderCustomerListScreen(lang, ledger) {
+  const w = wb().warung;
   const bookSwitch = `
     <div role="tablist" aria-label="${escapeHtml(t(lang, 'book_switch_aria'))}" style="display:grid; grid-template-columns:1fr 1fr; gap:4px; background:rgba(0,0,0,0.18); border-radius:12px; padding:4px; margin-bottom:12px;">
       ${['customer', 'supplier']
@@ -510,6 +590,21 @@ function renderCustomerListScreen(lang, ledger) {
             </div>
           </div>
         </div>
+        ${
+          !isProActive(appState)
+            ? `<div style="margin-top:8px; display:flex; justify-content:flex-end;">
+                 <button type="button" id="btn-usage-meter"
+                   style="background:rgba(255,255,255,0.16); border:1px solid rgba(255,255,255,0.3); border-radius:99px; color:#fff; font-size:11px; font-weight:700; padding:4px 12px; min-height:32px; display:inline-flex; align-items:center; gap:6px;">
+                   <span>${escapeHtml(
+                     isSupplierBook()
+                       ? t(lang, 'usage_meter_suppliers', { used: wb().suppliers.length, limit: FREE_SUPPLIER_LIMIT })
+                       : t(lang, 'usage_meter_customers', { used: wb().customers.length, limit: FREE_CUSTOMER_LIMIT })
+                   )}</span>
+                   <span style="opacity:0.85;">· Pro ↗</span>
+                 </button>
+               </div>`
+            : ''
+        }
       </div>
 
       <div style="padding:12px 16px 8px; display:flex; flex-direction:column; gap:8px; background:var(--card); border-bottom:1px solid var(--border);">
@@ -534,31 +629,8 @@ function renderCustomerListScreen(lang, ledger) {
         </div>
       </div>
 
-      ${
-        broadcastCount > 0 && !uiState.searchQuery && uiState.riskFilter === 'Semua'
-          ? `<div style="padding:12px 16px 0;">
-               <button type="button" id="btn-open-broadcast" class="btn-primary btn-wa" style="font-size:14px;">
-                 📣 ${escapeHtml(t(lang, 'list_broadcast_btn', { count: broadcastCount }))}
-               </button>
-             </div>`
-          : ''
-      }
-      ${renderNudgeCard(lang)}
-      ${renderDueTodaySection(lang, ledger)}
-
-      <div style="flex:1; padding:10px 16px 18px; display:flex; flex-direction:column; gap:8px;">
-        ${
-          filtered.length === 0
-            ? `<div style="text-align:center; padding:32px 16px; color:var(--text3);">
-                 <p style="font-size:14px; margin-bottom:12px;">${escapeHtml(bk(lang, 'empty_customers'))}</p>
-                 ${
-                   !isSupplierBook() && wb().customers.length === 0
-                     ? `<button type="button" id="btn-seed-demo-empty" class="btn-secondary">${escapeHtml(t(lang, 'empty_customers_cta'))}</button>`
-                     : ''
-                 }
-               </div>`
-            : filtered.map((c) => renderCustomerRow(lang, c)).join('')
-        }
+      <div id="customer-list-results" style="display:flex; flex-direction:column; flex:1;">
+        ${renderCustomerListResults(lang, ledger)}
       </div>
     </div>
   `;
@@ -742,9 +814,12 @@ function renderCustomerDetailScreen(lang, customer) {
                        : `<div style="margin-top:4px; color:var(--text3);">${escapeHtml(t(lang, 'supplier_plan_none'))}</div>`
                    }
                  </div>`
-              : `<div style="margin-top:10px;">
+              : `<div style="display:flex; flex-direction:column; gap:8px; margin-top:10px;">
                    <button type="button" id="btn-go-reminder" class="btn-primary btn-wa">
                      ${escapeHtml(t(lang, 'customer_send_wa_btn'))}
+                   </button>
+                   <button type="button" id="btn-open-rekap" class="btn-secondary" style="font-size:13px;">
+                     ${escapeHtml(t(lang, isProActive(appState) ? 'customer_rekap_btn' : 'customer_rekap_pro_btn'))}
                    </button>
                  </div>`
           }
@@ -905,7 +980,8 @@ function renderReminderScreen(lang, customer) {
   const sOpts = shareOpts(messageSurface());
   const currentMsg = uiState.messageEdited ? ensureShareLine(uiState.customMessage, sOpts) : generatedMsg;
   const qris = !isSupplierBook() ? qrisDataUrl() : null;
-  const qrisOn = Boolean(qris && uiState.attachQris);
+  const proActive = isProActive(appState);
+  const qrisOn = Boolean(qris && uiState.attachQris && proActive);
   const shownMsg = qrisOn ? withQrisLine(currentMsg, sOpts) : currentMsg;
   const waHref = buildWaLink(customer.phone62 || customer.phoneRaw, shownMsg, sOpts);
   const firstName = customer.name.split(' ')[0] || customer.name;
@@ -942,7 +1018,7 @@ function renderReminderScreen(lang, customer) {
           </div>
         </div>
         <span class="risk-badge risk-${customer.risk}">
-          <span class="risk-dot"></span>${escapeHtml(customer.risk)}
+          <span class="risk-dot"></span>${escapeHtml(riskLabel(lang, customer.risk))}
         </span>
       </div>
 
@@ -981,7 +1057,13 @@ function renderReminderScreen(lang, customer) {
                  <span class="photo-thumb" aria-hidden="true"><img src="${qris}" alt="" /></span>
                  <div style="flex:1; min-width:0; font-size:12px; color:var(--text3); line-height:1.4;">${escapeHtml(t(lang, 'reminder_qris_note'))}</div>
                  <button type="button" id="btn-toggle-qris" aria-pressed="${qrisOn}" class="btn-secondary" style="width:auto; font-size:12px; white-space:nowrap; ${qrisOn ? 'border-color:var(--primary); color:var(--primary-dark); background:var(--primary-light);' : ''}">
-                   ${escapeHtml(qrisOn ? t(lang, 'reminder_attach_qris_on') : t(lang, 'reminder_attach_qris_toggle'))}
+                   ${escapeHtml(
+                     !proActive
+                       ? t(lang, 'reminder_attach_qris_pro')
+                       : qrisOn
+                         ? t(lang, 'reminder_attach_qris_on')
+                         : t(lang, 'reminder_attach_qris_toggle')
+                   )}
                  </button>
                </div>`
             : ''
@@ -1156,6 +1238,15 @@ function renderBroadcastScreen(lang, ledger) {
       <div style="height:4px; background:var(--bg2);">
         <div style="height:4px; width:${progress.total ? Math.round((Math.min(b.index, progress.total) / progress.total) * 100) : 0}%; background:var(--primary); transition:width 0.2s;"></div>
       </div>
+      ${
+        !isProActive(appState)
+          ? `<div style="padding:8px 16px 0; text-align:center;">
+               <span style="display:inline-block; font-size:11px; font-weight:700; color:var(--text2); background:var(--amber-light); padding:4px 12px; border-radius:99px;">
+                 ${escapeHtml(t(lang, 'broadcast_free_quota', { used: getBroadcastDailyCount(appState), limit: FREE_BROADCAST_DAILY_LIMIT }))}
+               </span>
+             </div>`
+          : ''
+      }
       <div style="padding:16px; display:flex; flex-direction:column; gap:14px; flex:1;">
         ${body}
       </div>
@@ -1235,12 +1326,19 @@ function renderShareCardScreen(lang) {
 
           <div style="display:flex; justify-content:space-between; align-items:center; padding-top:10px; border-top:1px solid rgba(255,255,255,0.12); font-size:11px; color:rgba(255,255,255,0.5);">
             <span id="card-watermark-line">
-              ${escapeHtml(model.showWatermark ? model.watermarkText : `Laporan Resmi ${model.warungName}`)}
+              ${escapeHtml(model.showWatermark ? model.watermarkText : t(lang, 'card_official_report', { warung: model.warungName }))}
             </span>
           </div>
         </div>
 
         <canvas id="share-card-canvas" width="1080" height="1350" style="display:none;"></canvas>
+        ${
+          model.showWatermark
+            ? `<div style="text-align:center; margin-top:-6px;">
+                 <button type="button" class="link-quiet btn-remove-watermark">✨ ${escapeHtml(t(lang, 'remove_watermark_pro_link'))}</button>
+               </div>`
+            : ''
+        }
 
         <div style="background:var(--card); border-radius:var(--radius-sm); border:1px solid var(--border); padding:14px; display:flex; flex-direction:column; gap:6px;">
           <div style="font-size:13px; font-weight:700; color:var(--text2);">
@@ -1318,6 +1416,13 @@ function renderReceiptScreen(lang, customer) {
         </div>
 
         <canvas id="receipt-canvas" width="1080" height="1350" style="display:none;"></canvas>
+        ${
+          model.showWatermark
+            ? `<div style="text-align:center; margin-top:-6px;">
+                 <button type="button" class="link-quiet btn-remove-watermark">✨ ${escapeHtml(t(lang, 'remove_watermark_pro_link'))}</button>
+               </div>`
+            : ''
+        }
 
         <div style="display:flex; flex-direction:column; gap:8px; margin-top:auto;">
           <button type="button" id="btn-share-receipt" class="btn-primary btn-wa">
@@ -1332,6 +1437,98 @@ function renderReceiptScreen(lang, customer) {
           <div style="font-size:12px; color:var(--text3); text-align:center;">${escapeHtml(t(lang, 'receipt_fallback_hint'))}</div>
           <button type="button" id="btn-back-to-detail-bottom" class="btn-secondary">
             ${escapeHtml(t(lang, 'receipt_back_btn'))}
+          </button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderRekapScreen(lang, customer) {
+  const monthKey = uiState.rekapMonth || localIsoDate(new Date()).slice(0, 7);
+  let model;
+  try {
+    model = buildRekapModel(appState, { customerId: customer.id, monthKey });
+  } catch {
+    return renderCustomerDetailScreen(lang, customer);
+  }
+  return `
+    <div class="screen-body" data-screen="rekap">
+      <div class="topbar">
+        <button type="button" class="back-btn" id="btn-back-to-detail" aria-label="${escapeHtml(t(lang, 'back_aria_label'))}">←</button>
+        <div style="flex:1; min-width:0;">
+          <div style="font-weight:700; font-size:15px; color:var(--text);">${escapeHtml(t(lang, 'rekap_title'))}</div>
+          <div style="font-size:12px; color:var(--text3);">${escapeHtml(t(lang, 'rekap_subtitle'))}</div>
+        </div>
+      </div>
+
+      <div style="padding:16px; display:flex; flex-direction:column; gap:14px; flex:1;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; background:var(--card); border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:6px 10px;">
+          <button type="button" id="btn-rekap-prev" class="btn-secondary" style="width:auto; min-width:44px; padding:0 12px;">◀</button>
+          <div style="font-weight:700; font-size:14px; color:var(--text);">${escapeHtml(model.periodLabel)}</div>
+          <button type="button" id="btn-rekap-next" class="btn-secondary" style="width:auto; min-width:44px; padding:0 12px;">▶</button>
+        </div>
+
+        <div style="background:var(--card); border-radius:20px; overflow:hidden; border:1.5px solid var(--border); box-shadow:0 8px 28px rgba(0,0,0,0.12);">
+          <div style="background:var(--primary); padding:16px 18px; color:#fff; display:flex; justify-content:space-between; align-items:flex-end; gap:8px;">
+            <div>
+              <div style="font-size:10px; font-weight:700; letter-spacing:0.6px; opacity:0.85;">${escapeHtml(t(lang, 'rekap_title')).toUpperCase()}</div>
+              <div style="font-family:var(--font-display); font-size:19px; margin-top:2px;">${escapeHtml(model.warungName)}</div>
+            </div>
+            <div style="font-size:12px; font-weight:700; opacity:0.92;">${escapeHtml(model.periodLabel)}</div>
+          </div>
+
+          <div style="padding:14px 16px; display:flex; flex-direction:column; gap:12px;">
+            <div style="font-weight:700; font-size:15px; color:var(--text);">${escapeHtml(model.customerName)}</div>
+            <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; background:var(--bg); border-radius:var(--radius-sm); padding:10px;">
+              <div>
+                <div style="font-size:10px; color:var(--text3);">${escapeHtml(t(lang, 'rekap_period_debt'))}</div>
+                <div style="font-size:13px; font-weight:700; color:var(--red); margin-top:2px;">${escapeHtml(model.periodDebtFormatted)}</div>
+              </div>
+              <div>
+                <div style="font-size:10px; color:var(--text3);">${escapeHtml(t(lang, 'rekap_period_paid'))}</div>
+                <div style="font-size:13px; font-weight:700; color:var(--primary-dark); margin-top:2px;">${escapeHtml(model.periodPaidFormatted)}</div>
+              </div>
+              <div>
+                <div style="font-size:10px; color:var(--text3);">${escapeHtml(t(lang, 'rekap_remaining'))}</div>
+                <div style="font-size:13px; font-weight:700; color:${model.isLunas ? 'var(--primary-dark)' : 'var(--amber)'}; margin-top:2px;">${model.isLunas ? 'LUNAS ✅' : escapeHtml(model.remainingFormatted)}</div>
+              </div>
+            </div>
+
+            ${
+              model.entries.length === 0
+                ? `<div style="font-size:13px; color:var(--text3); text-align:center; padding:14px 0;">${escapeHtml(t(lang, 'rekap_empty'))}</div>`
+                : `<div style="display:flex; flex-direction:column; gap:6px;">
+                     ${model.entries
+                       .map(
+                         (e) => `
+                           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px; padding:6px 0; border-bottom:1px solid var(--border);">
+                             <span style="color:var(--text3); flex-shrink:0;">${escapeHtml(e.dateLabel)}</span>
+                             <span style="flex:1; min-width:0; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(e.note)}</span>
+                             <span style="font-weight:700; color:${e.type === 'debt' ? 'var(--red)' : 'var(--primary-dark)'}; flex-shrink:0;">${escapeHtml(e.amountFormatted)}</span>
+                           </div>`
+                       )
+                       .join('')}
+                     ${
+                       model.overflowCount > 0
+                         ? `<div style="font-size:11px; color:var(--text3); padding-top:4px;">${escapeHtml(t(lang, 'rekap_more_rows', { count: model.overflowCount }))}</div>`
+                         : ''
+                     }
+                   </div>`
+            }
+          </div>
+        </div>
+
+        <canvas id="rekap-canvas" width="1080" height="1350" style="display:none;"></canvas>
+
+        <div style="display:flex; flex-direction:column; gap:8px; margin-top:auto;">
+          <button type="button" id="btn-share-rekap" class="btn-primary btn-wa">
+            <span>📤</span><span>${escapeHtml(t(lang, 'rekap_share_cta'))}</span>
+          </button>
+          <button type="button" id="btn-download-rekap" class="btn-secondary">
+            ⬇️ ${escapeHtml(t(lang, 'rekap_download_cta'))}
+          </button>
+          <button type="button" id="btn-back-to-detail-bottom" class="btn-secondary">
+            ${escapeHtml(t(lang, 'rekap_back_btn'))}
           </button>
         </div>
       </div>
@@ -1466,7 +1663,7 @@ function renderStatsScreen(lang) {
                    ${st.topDebtors
                      .map(
                        (c) => `
-                         <button type="button" class="customer-row-card" data-customer-id="${escapeHtml(c.id)}"
+                         <button type="button" class="customer-row-card" data-customer-id="${escapeHtml(c.id)}" data-book="customer"
                            style="display:flex; align-items:center; gap:10px; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); padding:8px 12px; text-align:left; width:100%; min-height:48px;">
                            <span style="width:24px; height:24px; border-radius:50%; background:var(--bg2); display:inline-flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; color:var(--text2); flex-shrink:0;">${c.rank}</span>
                            <span style="flex:1; min-width:0; font-size:14px; font-weight:600; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.name)}</span>
@@ -1543,9 +1740,11 @@ function renderSettingsScreen(lang) {
             isProActive(appState)
               ? ''
               : `<div style="font-size:13px; color:var(--text3);">${escapeHtml(t(lang, uiState.billingAvailable ? 'pro_gate_desc_buy' : 'pro_gate_desc'))}</div>
-                 <button type="button" id="btn-open-pro-gate" class="btn-primary">${brandMark()} ${escapeHtml(
-                   uiState.billingAvailable ? t(lang, 'pro_buy_btn', { price: uiState.proPrice }) : t(lang, 'pro_gate_coming_soon')
-                 )}</button>`
+                 ${
+                   uiState.billingAvailable
+                     ? `<button type="button" id="btn-open-pro-gate" class="btn-primary">${brandMark()} ${escapeHtml(proBuyLabel(lang))}</button>`
+                     : `<a id="btn-settings-pro-play-link" href="${escapeHtml(PLAY_LISTING_URL)}" target="_blank" rel="noopener noreferrer" class="btn-primary tap-target">${brandMark()} ${escapeHtml(t(lang, 'pro_get_on_play_btn'))}</a>`
+                 }`
           }
         </div>
 
@@ -1704,9 +1903,9 @@ function renderSettingsScreen(lang) {
           <button type="button" id="btn-load-demo-6" class="btn-secondary">
             ${escapeHtml(t(lang, 'settings_demo_load_6'))}
           </button>
-          <button type="button" id="btn-load-demo-12" class="btn-secondary">
+          ${isProActive(appState) ? `<button type="button" id="btn-load-demo-12" class="btn-secondary">
             ${escapeHtml(t(lang, 'settings_demo_load_12'))}
-          </button>
+          </button>` : ''}
         </div>
 
         <!-- Backup JSON & CSV Export -->
@@ -1758,6 +1957,23 @@ function renderSettingsScreen(lang) {
             ${escapeHtml(t(lang, 'settings_privacy_link'))}
           </a>
           <p style="margin-top:4px;">Bonrapi ${APP_VERSION}</p>
+          ${
+            isProActive(appState)
+              ? ''
+              : uiState.reviewerEntry
+                ? `<form id="form-reviewer-code" style="display:flex; flex-direction:column; gap:8px; border-top:1px solid var(--border); padding-top:12px; margin-top:10px; text-align:left;">
+                     <label class="field-label" for="reviewer-code-input">${escapeHtml(t(lang, 'reviewer_code_label'))}</label>
+                     <div style="display:flex; gap:8px;">
+                       <input id="reviewer-code-input" name="code" class="field-input" type="text" required maxlength="40"
+                         autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" />
+                       <button type="submit" class="btn-primary" style="width:auto; white-space:nowrap;" ${uiState.reviewerBusy ? 'disabled' : ''}>${escapeHtml(t(lang, 'reviewer_code_submit'))}</button>
+                     </div>
+                     ${uiState.billingNotice ? `<p style="font-size:12px; font-weight:700; color:var(--text);">${escapeHtml(uiState.billingNotice)}</p>` : ''}
+                   </form>`
+                : `<div style="margin-top:6px;">
+                     <button type="button" id="btn-reviewer-code" class="link-quiet">${escapeHtml(t(lang, 'reviewer_code_link'))}</button>
+                   </div>`
+          }
         </div>
       </div>
     </div>
@@ -1789,7 +2005,7 @@ function renderAddCustomerSheet(lang) {
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
           <div class="field-group">
             <label class="field-label" for="add-cust-debt">${escapeHtml(bk(lang, 'sheet_initial_debt_label'))}</label>
-            <input id="add-cust-debt" name="initialDebtIdr" class="field-input" type="number" min="0" step="1" inputmode="numeric"
+            <input id="add-cust-debt" name="initialDebtIdr" class="field-input" type="text" inputmode="numeric"
               placeholder="${escapeHtml(t(lang, 'sheet_initial_debt_placeholder'))}" />
           </div>
           <div class="field-group">
@@ -1833,7 +2049,7 @@ function renderAddDebtSheet(lang, customer) {
         </div>
         <div class="field-group">
           <label class="field-label" for="debt-amount">${escapeHtml(t(lang, 'sheet_amount_label'))}</label>
-          <input id="debt-amount" name="amountIdr" class="field-input" type="number" min="1" step="1" inputmode="numeric" required
+          <input id="debt-amount" name="amountIdr" class="field-input" type="text" inputmode="numeric" required
             placeholder="${escapeHtml(t(lang, 'sheet_amount_placeholder'))}" />
         </div>
         <div class="field-group">
@@ -2041,7 +2257,7 @@ function renderRecordPaySheet(lang, customer) {
         </div>
         <div class="field-group">
           <label class="field-label" for="pay-amount">${escapeHtml(t(lang, 'sheet_amount_label'))}</label>
-          <input id="pay-amount" name="amountIdr" class="field-input" type="number" min="1" step="1" inputmode="numeric" required
+          <input id="pay-amount" name="amountIdr" class="field-input" type="text" inputmode="numeric" required
             value="${currentBalance > 0 ? currentBalance : ''}"
             placeholder="${escapeHtml(t(lang, 'sheet_amount_placeholder'))}" />
         </div>
@@ -2085,27 +2301,13 @@ function renderProGateSheet(lang) {
             proActive
               ? ''
               : uiState.billingAvailable
-                ? `<button type="button" id="btn-buy-pro" class="btn-primary" ${uiState.billingBusy ? 'disabled' : ''}>${brandMark()} ${escapeHtml(t(lang, 'pro_buy_btn', { price: uiState.proPrice }))}</button>
+                ? `<button type="button" id="btn-buy-pro" class="btn-primary" ${uiState.billingBusy ? 'disabled' : ''}>${brandMark()} ${escapeHtml(proBuyLabel(lang))}</button>
                    <button type="button" id="btn-restore-pro" class="btn-secondary" ${uiState.billingBusy ? 'disabled' : ''}>${escapeHtml(t(lang, 'pro_restore_btn'))}</button>`
-                : `<div class="btn-secondary" aria-disabled="true" style="opacity:0.7; cursor:default;">${brandMark({ tile: true })} ${escapeHtml(t(lang, 'pro_gate_coming_soon'))}</div>`
+                : `<a id="btn-pro-play-link" href="${escapeHtml(PLAY_LISTING_URL)}" target="_blank" rel="noopener noreferrer" class="btn-primary tap-target">${brandMark()} ${escapeHtml(t(lang, 'pro_get_on_play_btn'))}</a>`
           }
-          <button type="button" id="btn-cancel-sheet" class="${proActive || uiState.billingAvailable ? 'btn-secondary' : 'btn-primary'}">
+          <button type="button" id="btn-cancel-sheet" class="btn-secondary">
             ${escapeHtml(t(lang, proActive ? 'btn_close' : 'pro_gate_close_btn'))}
           </button>
-          ${
-            proActive
-              ? ''
-              : uiState.reviewerEntry
-                ? `<form id="form-reviewer-code" style="display:flex; flex-direction:column; gap:8px; border-top:1px solid var(--border); padding-top:12px;">
-                     <label class="field-label" for="reviewer-code-input">${escapeHtml(t(lang, 'reviewer_code_label'))}</label>
-                     <div style="display:flex; gap:8px;">
-                       <input id="reviewer-code-input" name="code" class="field-input" type="text" required maxlength="40"
-                         autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" />
-                       <button type="submit" class="btn-primary" style="width:auto; white-space:nowrap;" ${uiState.reviewerBusy ? 'disabled' : ''}>${escapeHtml(t(lang, 'reviewer_code_submit'))}</button>
-                     </div>
-                   </form>`
-                : `<button type="button" id="btn-reviewer-code" class="link-quiet">${escapeHtml(t(lang, 'reviewer_code_link'))}</button>`
-          }
         </div>
       </div>
     </div>
@@ -2136,7 +2338,7 @@ function renderBottomNav(lang) {
         .map((item) => {
           const active =
             uiState.screen === item.id ||
-            (['detail', 'reminder', 'card', 'broadcast', 'receipt', 'stats'].includes(uiState.screen) && item.id === 'list') ||
+            (['detail', 'reminder', 'card', 'broadcast', 'receipt', 'rekap', 'stats'].includes(uiState.screen) && item.id === 'list') ||
             (uiState.screen === 'sign' && item.id === 'settings');
           return `
             <button type="button" class="bottom-nav-btn ${active ? 'active' : ''}" data-nav="${item.id}">
@@ -2170,6 +2372,8 @@ export function renderApp() {
     screenHtml = renderReminderScreen(lang, selectedCustomer);
   } else if (uiState.screen === 'receipt' && selectedCustomer) {
     screenHtml = renderReceiptScreen(lang, selectedCustomer);
+  } else if (uiState.screen === 'rekap' && selectedCustomer) {
+    screenHtml = renderRekapScreen(lang, selectedCustomer);
   } else if (uiState.screen === 'card') {
     screenHtml = renderShareCardScreen(lang);
   } else if (uiState.screen === 'broadcast') {
@@ -2225,6 +2429,15 @@ export function renderApp() {
       } catch { /* model invalid: screen already fell back to detail */ }
     }
   }
+  if (uiState.screen === 'rekap' && selectedCustomer) {
+    const canvas = root.querySelector('#rekap-canvas');
+    if (canvas) {
+      try {
+        const monthKey = uiState.rekapMonth || localIsoDate(new Date()).slice(0, 7);
+        drawRekapToCanvas(canvas, buildRekapModel(appState, { customerId: selectedCustomer.id, monthKey }));
+      } catch { /* model invalid */ }
+    }
+  }
   if (uiState.screen === 'sign') {
     const canvas = root.querySelector('#sign-canvas');
     if (canvas) drawSign(canvas).catch((err) => console.error('Sign draw failed:', err));
@@ -2275,17 +2488,74 @@ function bindEvents(selectedCustomer, lang) {
     });
   }
 
-  // Search input
+  const bindCustomerRowClicks = (scope) => {
+    scope.querySelectorAll('.customer-row-card').forEach((card) => {
+      card.addEventListener('click', () => {
+        const targetBook = card.getAttribute('data-book');
+        if (targetBook === 'customer' || targetBook === 'supplier') {
+          uiState.book = targetBook;
+        }
+        uiState.selectedCustomerId = card.getAttribute('data-customer-id');
+        uiState.screen = 'detail';
+        renderApp();
+      });
+    });
+  };
+
+  // Search input (update only #customer-list-results so IME & Android keyboard never flicker)
   const searchInput = root.querySelector('#customer-search-input');
   if (searchInput) {
     searchInput.addEventListener('input', (e) => {
       uiState.searchQuery = e.target.value;
-      const pos = e.target.selectionStart;
-      renderApp();
-      const nextInput = document.getElementById('customer-search-input');
-      if (nextInput) {
-        nextInput.focus();
-        nextInput.setSelectionRange(pos, pos);
+      const resultsEl = root.querySelector('#customer-list-results');
+      if (resultsEl) {
+        resultsEl.innerHTML = renderCustomerListResults(lang, ledgerFor());
+        bindCustomerRowClicks(resultsEl);
+        const seedBtnIn = resultsEl.querySelector('#btn-seed-demo-empty');
+        if (seedBtnIn) {
+          seedBtnIn.addEventListener('click', () => {
+            appState = seedDemoData(appState, globalThis.localStorage, { count: 6 });
+            renderApp();
+          });
+        }
+        const broadcastBtnIn = resultsEl.querySelector('#btn-open-broadcast');
+        if (broadcastBtnIn) {
+          broadcastBtnIn.addEventListener('click', () => {
+            if (!canSendBroadcast(appState)) {
+              openProGate();
+              return;
+            }
+            uiState.broadcast = { index: 0, sentIds: [], tone: appState.settings.tone || 'sopan' };
+            uiState.screen = 'broadcast';
+            renderApp();
+          });
+        }
+        const nudgeBackupIn = resultsEl.querySelector('#btn-nudge-backup');
+        if (nudgeBackupIn) {
+          nudgeBackupIn.addEventListener('click', () => {
+            saveBackupFile();
+            renderApp();
+          });
+        }
+        const nudgeLaterIn = resultsEl.querySelector('#btn-nudge-later');
+        if (nudgeLaterIn) {
+          nudgeLaterIn.addEventListener('click', () => {
+            const card = resultsEl.querySelector('#nudge-card');
+            const now = new Date().toISOString();
+            const patch = card && card.getAttribute('data-nudge') === 'rate' ? { rateSnoozedAt: now } : { backupSnoozedAt: now };
+            appState = updateSettings(appState, { nudges: { ...appState.settings.nudges, ...patch } });
+            renderApp();
+          });
+        }
+        const nudgeRateIn = resultsEl.querySelector('#btn-nudge-rate');
+        if (nudgeRateIn) {
+          nudgeRateIn.addEventListener('click', () => {
+            setTimeout(() => {
+              appState = updateSettings(appState, { nudges: { ...appState.settings.nudges, rate: 'done' } });
+              renderApp();
+            }, 0);
+          });
+        }
       }
     });
   }
@@ -2299,13 +2569,7 @@ function bindEvents(selectedCustomer, lang) {
   });
 
   // Customer row cards -> open detail screen
-  root.querySelectorAll('.customer-row-card').forEach((card) => {
-    card.addEventListener('click', () => {
-      uiState.selectedCustomerId = card.getAttribute('data-customer-id');
-      uiState.screen = 'detail';
-      renderApp();
-    });
-  });
+  bindCustomerRowClicks(root);
 
   // Back to list from detail
   const backToListBtn = root.querySelector('#btn-back-to-list');
@@ -2382,8 +2646,7 @@ function bindEvents(selectedCustomer, lang) {
         appState = addBook(appState, { name });
       } catch (err) {
         if (err && err.code === 'PRO_LIMIT_REACHED') {
-          uiState.activeSheet = 'proGate';
-          renderApp();
+          openProGate();
         }
         return;
       }
@@ -2397,12 +2660,56 @@ function bindEvents(selectedCustomer, lang) {
   }
   const booksProGateBtn = root.querySelector('#btn-books-pro-gate');
   if (booksProGateBtn) {
-    booksProGateBtn.addEventListener('click', () => {
-      uiState.billingNotice = '';
-      uiState.activeSheet = 'proGate';
+    booksProGateBtn.addEventListener('click', () => openProGate());
+  }
+
+  // Usage meter pill & remove-watermark links -> open Pro Gate
+  root.querySelectorAll('#btn-usage-meter, .btn-remove-watermark').forEach((btn) => {
+    btn.addEventListener('click', () => openProGate());
+  });
+
+  // Monthly Rekap (Pro): open from customer detail, switch month, share/download PNG
+  const openRekapBtn = root.querySelector('#btn-open-rekap');
+  if (openRekapBtn && selectedCustomer) {
+    openRekapBtn.addEventListener('click', () => {
+      if (!isProActive(appState)) {
+        openProGate();
+        return;
+      }
+      uiState.rekapMonth = localIsoDate(new Date()).slice(0, 7);
+      uiState.screen = 'rekap';
       renderApp();
     });
   }
+  const rekapPrevBtn = root.querySelector('#btn-rekap-prev');
+  if (rekapPrevBtn) {
+    rekapPrevBtn.addEventListener('click', () => {
+      uiState.rekapMonth = shiftMonthKey(uiState.rekapMonth || localIsoDate(new Date()).slice(0, 7), -1);
+      renderApp();
+    });
+  }
+  const rekapNextBtn = root.querySelector('#btn-rekap-next');
+  if (rekapNextBtn) {
+    rekapNextBtn.addEventListener('click', () => {
+      uiState.rekapMonth = shiftMonthKey(uiState.rekapMonth || localIsoDate(new Date()).slice(0, 7), 1);
+      renderApp();
+    });
+  }
+  const rekapAction = async (forceDownload) => {
+    const canvas = root.querySelector('#rekap-canvas');
+    if (!canvas || !selectedCustomer) return;
+    try {
+      const monthKey = uiState.rekapMonth || localIsoDate(new Date()).slice(0, 7);
+      const model = buildRekapModel(appState, { customerId: selectedCustomer.id, monthKey });
+      await shareOrDownloadRekap(canvas, model, { forceDownload });
+    } catch (err) {
+      console.error('Rekap share failed:', err);
+    }
+  };
+  const shareRekapBtn = root.querySelector('#btn-share-rekap');
+  if (shareRekapBtn) shareRekapBtn.addEventListener('click', () => rekapAction(false));
+  const downloadRekapBtn = root.querySelector('#btn-download-rekap');
+  if (downloadRekapBtn) downloadRekapBtn.addEventListener('click', () => rekapAction(true));
 
   // Book switch: Piutang (pelanggan) | Hutang (supplier)
   root.querySelectorAll('.book-switch-btn').forEach((btn) => {
@@ -2468,6 +2775,10 @@ function bindEvents(selectedCustomer, lang) {
   const openBroadcastBtn = root.querySelector('#btn-open-broadcast');
   if (openBroadcastBtn) {
     openBroadcastBtn.addEventListener('click', () => {
+      if (!canSendBroadcast(appState)) {
+        openProGate();
+        return;
+      }
       uiState.broadcast = { index: 0, sentIds: [], tone: appState.settings.tone || 'sopan' };
       uiState.screen = 'broadcast';
       renderApp();
@@ -2476,12 +2787,19 @@ function bindEvents(selectedCustomer, lang) {
 
   const broadcastSendEl = root.querySelector('#btn-broadcast-send');
   if (broadcastSendEl) {
-    broadcastSendEl.addEventListener('click', () => {
+    broadcastSendEl.addEventListener('click', (e) => {
       const customerId = broadcastSendEl.getAttribute('data-customer-id');
-      if (customerId && !uiState.broadcast.sentIds.includes(customerId)) {
+      const alreadySentThisRun = customerId && uiState.broadcast.sentIds.includes(customerId);
+      if (!alreadySentThisRun && !canSendBroadcast(appState)) {
+        e.preventDefault();
+        openProGate();
+        return;
+      }
+      if (customerId && !alreadySentThisRun) {
         uiState.broadcast.sentIds.push(customerId);
         try {
           appState = logReminder(appState, { customerId, tone: uiState.broadcast.tone });
+          appState = recordBroadcastSend(appState);
         } catch { /* customer vanished mid-queue */ }
       }
       setTimeout(() => renderApp(), 200);
@@ -2644,11 +2962,7 @@ function bindEvents(selectedCustomer, lang) {
   // Pro+ cloud backup: create vault, restore, back up now, auto toggle, forget, delete remote
   const cloudProGateBtn = root.querySelector('#btn-cloud-pro-gate');
   if (cloudProGateBtn) {
-    cloudProGateBtn.addEventListener('click', () => {
-      uiState.billingNotice = '';
-      uiState.activeSheet = 'proGate';
-      renderApp();
-    });
+    cloudProGateBtn.addEventListener('click', () => openProGate());
   }
   root.querySelectorAll('#btn-cloud-create, #btn-cloud-restore').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2809,6 +3123,10 @@ function bindEvents(selectedCustomer, lang) {
   const toggleQrisBtn = root.querySelector('#btn-toggle-qris');
   if (toggleQrisBtn) {
     toggleQrisBtn.addEventListener('click', () => {
+      if (!isProActive(appState)) {
+        openProGate();
+        return;
+      }
       uiState.attachQris = !uiState.attachQris;
       uiState.qrisFallbackHint = false;
       uiState.sentFeedback = false;
@@ -2882,13 +3200,20 @@ function bindEvents(selectedCustomer, lang) {
       uiState.messageEdited = true;
       const sOpts = shareOpts(messageSurface());
       const fullMsg = ensureShareLine(uiState.customMessage, sOpts);
+      const qrisOn = Boolean(!isSupplierBook() && qrisDataUrl() && uiState.attachQris);
+      const shownMsg = qrisOn ? withQrisLine(fullMsg, sOpts) : fullMsg;
       const previewBubble = root.querySelector('#wa-bubble-preview-text');
       if (previewBubble) {
-        previewBubble.innerHTML = formatWaBoldHtml(fullMsg);
+        previewBubble.innerHTML = formatWaBoldHtml(shownMsg);
       }
+      const nextHref = buildWaLink(selectedCustomer.phone62 || selectedCustomer.phoneRaw, shownMsg, sOpts);
       const waLinkEl = root.querySelector('#btn-send-wa-link');
       if (waLinkEl) {
-        waLinkEl.setAttribute('href', buildWaLink(selectedCustomer.phone62 || selectedCustomer.phoneRaw, fullMsg, sOpts));
+        waLinkEl.setAttribute('href', nextHref);
+      }
+      const waQrisEl = root.querySelector('#btn-send-wa-qris');
+      if (waQrisEl) {
+        waQrisEl.setAttribute('data-wa-href', nextHref);
       }
     });
   }
@@ -3018,11 +3343,7 @@ function bindEvents(selectedCustomer, lang) {
   }
   const templateProGateBtn = root.querySelector('#btn-template-pro-gate');
   if (templateProGateBtn) {
-    templateProGateBtn.addEventListener('click', () => {
-      uiState.billingNotice = '';
-      uiState.activeSheet = 'proGate';
-      renderApp();
-    });
+    templateProGateBtn.addEventListener('click', () => openProGate());
   }
 
   // Demo data replaces every customer/debt/payment, so ask first when real data exists
@@ -3042,6 +3363,7 @@ function bindEvents(selectedCustomer, lang) {
   const loadDemo12Btn = root.querySelector('#btn-load-demo-12');
   if (loadDemo12Btn) {
     loadDemo12Btn.addEventListener('click', () => {
+      if (!isProActive(appState)) return; // 12 demo customers would put a free shop over its limit
       if (!confirmDemoLoad()) return;
       appState = seedDemoData(appState, globalThis.localStorage, { count: 12 });
       uiState.screen = 'list';
@@ -3055,6 +3377,10 @@ function bindEvents(selectedCustomer, lang) {
       if (!window.confirm(t(lang, 'settings_wipe_confirm'))) return;
       if (undoTimer) clearTimeout(undoTimer);
       clearUndo();
+      cloudPassphrase = null;
+      scheduleAutoBackup.cancel();
+      uiState.cloudNotice = '';
+      uiState.cloudError = '';
       uiState.toastMessage = null;
       uiState.selectedCustomerId = null;
       uiState.searchQuery = '';
@@ -3182,8 +3508,7 @@ function bindEvents(selectedCustomer, lang) {
         triggerFileDownload(csv, 'bonrapi-laporan-piutang.csv', 'text/csv;charset=utf-8');
       } catch (err) {
         if (err && err.code === 'PRO_REQUIRED') {
-          uiState.activeSheet = 'proGate';
-          renderApp();
+          openProGate();
         }
       }
     });
@@ -3216,13 +3541,18 @@ function bindEvents(selectedCustomer, lang) {
     addDebtForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const fd = new FormData(addDebtForm);
-      appState = bookFns().addDebt(appState, {
-        customerId: selectedCustomer.id,
-        amountIdr: fd.get('amountIdr'),
-        note: fd.get('note'),
-        date: fd.get('date'),
-        dueDate: String(fd.get('dueDate') || '') || null
-      });
+      try {
+        appState = bookFns().addDebt(appState, {
+          customerId: selectedCustomer.id,
+          amountIdr: fd.get('amountIdr'),
+          note: fd.get('note'),
+          date: fd.get('date'),
+          dueDate: String(fd.get('dueDate') || '') || null
+        });
+      } catch (err) {
+        showSaveError(addDebtForm.querySelector('#debt-amount'), err);
+        return;
+      }
       uiState.activeSheet = null;
       const allDebts = bookDebts();
       const newestDebt = allDebts[allDebts.length - 1];
@@ -3243,12 +3573,17 @@ function bindEvents(selectedCustomer, lang) {
     recordPayForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const fd = new FormData(recordPayForm);
-      appState = bookFns().addPayment(appState, {
-        customerId: selectedCustomer.id,
-        amountIdr: fd.get('amountIdr'),
-        note: fd.get('note'),
-        date: fd.get('date')
-      });
+      try {
+        appState = bookFns().addPayment(appState, {
+          customerId: selectedCustomer.id,
+          amountIdr: fd.get('amountIdr'),
+          note: fd.get('note'),
+          date: fd.get('date')
+        });
+      } catch (err) {
+        showSaveError(recordPayForm.querySelector('#pay-amount'), err);
+        return;
+      }
       uiState.activeSheet = null;
       const newest = isSupplierBook() ? null : wb().payments[wb().payments.length - 1];
       uiState.lastPaymentId = newest ? newest.id : null;
@@ -3285,16 +3620,17 @@ function bindEvents(selectedCustomer, lang) {
     });
   }
 
-  // Open add customer sheet (check 25-customer free tier limit first)
+  // Open add customer/supplier sheet (check free tier limit first)
   const addCustBtn = root.querySelector('#btn-open-add-customer');
   if (addCustBtn) {
     addCustBtn.addEventListener('click', () => {
-      if (!isSupplierBook() && !canAddCustomer(appState)) {
-        uiState.activeSheet = 'proGate';
+      const blocked = isSupplierBook() ? !canAddSupplier(appState) : !canAddCustomer(appState);
+      if (blocked) {
+        openProGate();
       } else {
         uiState.activeSheet = 'addCustomer';
+        renderApp();
       }
-      renderApp();
     });
   }
 
@@ -3311,23 +3647,21 @@ function bindEvents(selectedCustomer, lang) {
 
   const openProGateBtn = root.querySelector('#btn-open-pro-gate');
   if (openProGateBtn) {
-    openProGateBtn.addEventListener('click', () => {
-      uiState.billingNotice = '';
-      uiState.activeSheet = 'proGate';
-      renderApp();
-    });
+    openProGateBtn.addEventListener('click', () => openProGate());
   }
 
   const buyProBtn = root.querySelector('#btn-buy-pro');
   if (buyProBtn) {
     buyProBtn.addEventListener('click', async () => {
       if (uiState.billingBusy) return;
+      trackPulse('buy_tap');
       uiState.billingBusy = true;
       uiState.billingNotice = '';
       renderApp();
       try {
         await buyPro();
         appState = updateSettings(appState, { isPro: true });
+        trackPulse('purchase_ok');
         uiState.billingNotice = t(lang, 'pro_active');
       } catch (err) {
         uiState.billingNotice = t(lang, err && err.code === 'cancelled' ? 'purchase_cancelled' : 'purchase_failed');
@@ -3436,8 +3770,9 @@ function bindEvents(selectedCustomer, lang) {
         renderApp();
       } catch (err) {
         if (err && err.code === 'PRO_LIMIT_REACHED') {
-          uiState.activeSheet = 'proGate';
-          renderApp();
+          openProGate();
+        } else {
+          showSaveError(addCustForm.querySelector(err instanceof RangeError ? '#add-cust-debt' : '[name="name"]'), err);
         }
       }
     });

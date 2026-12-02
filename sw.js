@@ -3,9 +3,10 @@
 // BUMP THIS ON EVERY DEPLOY (v3 = language switch; v4 = v2/v3 feature release 2026-10-25;
 // v9 = Bonrapi rename + new icon set 2026-11-05; v10 = reviewer access code, lib/reviewer.js;
 // v11 = 1.3 word-of-mouth release: link page footer, receipt QR, counter poster, nudges;
-// v12 = 2026-11-26 anonymous Pulse counts, pulse.js).
+// v12 = 2026-11-26 anonymous Pulse counts, pulse.js;
+// v14 = 2026-11-30 Pro tier tightening, Monthly Rekap PNG, bug fixes).
 // The 'kilat-' prefix is plumbing and stays.
-const CACHE_NAME = 'kilat-shell-v13';
+const CACHE_NAME = 'kilat-shell-v14';
 
 const PRECACHE_ASSETS = [
   './',
@@ -31,6 +32,7 @@ const PRECACHE_ASSETS = [
   './lib/broadcast.js',
   './lib/canvas-share.js',
   './lib/receipt-card.js',
+  './lib/rekap-card.js',
   './lib/photos.js',
   './lib/stats.js',
   './lib/qris.js',

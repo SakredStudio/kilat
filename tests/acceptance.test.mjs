@@ -52,6 +52,7 @@ test('acceptance: 12 customers + 20 debts added, Tinggi filter, sopan WA reminde
     { name: 'Warung Bu Siti', ownerName: 'Bu Siti', phone: '08111222333', dueDays: 14, hasCompletedSetup: true },
     mem
   );
+  state = updateSettings(state, { isPro: true }, mem);
 
   // 1. Add 12 customers
   const customersInput = [
@@ -61,12 +62,12 @@ test('acceptance: 12 customers + 20 debts added, Tinggi filter, sopan WA reminde
     { id: 'c4', name: 'Mbak Rina Kusuma', phone: '81356789012', note: 'Pulsa + snack' },
     { id: 'c5', name: 'Pak Hendra Gunawan', phone: '087890123456', note: 'Gula, kopi' },
     { id: 'c6', name: 'Bu Lestari Wulandari', phone: '089012345678', note: 'Sabun, sampo' },
-    { id: 'c7', name: 'Pak Joko Widodo', phone: '081298765432', note: 'Gas LPG 3kg' },
+    { id: 'c7', name: 'Pak Wahyu Pratama', phone: '081298765432', note: 'Gas LPG 3kg' },
     { id: 'c8', name: 'Bu Ratna Sari', phone: '081387654321', note: 'Telur 2kg' },
-    { id: 'c9', name: 'Kang Dedi Mulyadi', phone: '085712345678', note: 'Kopi sachet' },
+    { id: 'c9', name: 'Kang Ujang Supriatna', phone: '085712345678', note: 'Kopi sachet' },
     { id: 'c10', name: 'Mbak Fitri Handayani', phone: '087712345678', note: 'Susu anak' },
-    { id: 'c11', name: 'Pak Bambang Pamungkas', phone: '081912345678', note: 'Sembako hajatan' },
-    { id: 'c12', name: 'Bu Yuni Shara', phone: '082112345678', note: 'Bumbu dapur' }
+    { id: 'c11', name: 'Pak Slamet Raharjo', phone: '081912345678', note: 'Sembako hajatan' },
+    { id: 'c12', name: 'Bu Endang Lestari', phone: '082112345678', note: 'Bumbu dapur' }
   ];
 
   for (const c of customersInput) {
