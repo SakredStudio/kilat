@@ -7,7 +7,7 @@
 // v14 = 2026-11-30 Pro tier tightening, Monthly Rekap PNG, bug fixes;
 // v15 = 2026-12-09 iPhone Add to Home Screen hint, ios-hint.js).
 // The 'kilat-' prefix is plumbing and stays.
-const CACHE_NAME = 'kilat-shell-v15';
+const CACHE_NAME = 'kilat-shell-v16';
 
 const PRECACHE_ASSETS = [
   './',
