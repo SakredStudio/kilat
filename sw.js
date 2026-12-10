@@ -4,9 +4,10 @@
 // v9 = Bonrapi rename + new icon set 2026-11-05; v10 = reviewer access code, lib/reviewer.js;
 // v11 = 1.3 word-of-mouth release: link page footer, receipt QR, counter poster, nudges;
 // v12 = 2026-11-26 anonymous Pulse counts, pulse.js;
-// v14 = 2026-11-30 Pro tier tightening, Monthly Rekap PNG, bug fixes).
+// v14 = 2026-11-30 Pro tier tightening, Monthly Rekap PNG, bug fixes;
+// v15 = 2026-12-09 iPhone Add to Home Screen hint, ios-hint.js).
 // The 'kilat-' prefix is plumbing and stays.
-const CACHE_NAME = 'kilat-shell-v14';
+const CACHE_NAME = 'kilat-shell-v15';
 
 const PRECACHE_ASSETS = [
   './',
@@ -15,6 +16,7 @@ const PRECACHE_ASSETS = [
   './styles.css',
   './app.js',
   './pulse.js',
+  './ios-hint.js',
   './manifest.webmanifest',
   './i18n/id.json',
   './i18n/en.json',
