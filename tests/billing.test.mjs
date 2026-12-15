@@ -107,3 +107,23 @@ test('billing: user cancel surfaces as code "cancelled"', async () => {
   const { win } = fakeWindow({ showResult: 'abort' });
   await assert.rejects(buyPro(win), (e) => e.code === 'cancelled');
 });
+
+// Duet review 2026-12-13, A2: a refunded or revoked purchase must switch Pro off, but only on a clear answer.
+test('billing: proPurchaseStatus is owned / none / unknown, and only a real list counts as "none"', async () => {
+  const { proPurchaseStatus } = await import('../lib/billing.js');
+  const winWith = (listPurchases) => ({ getDigitalGoodsService: async () => ({ getDetails: async () => [], listPurchases }) });
+  assert.equal(await proPurchaseStatus(winWith(async () => [{ itemId: PRO_SKU, purchaseToken: 't' }])), 'owned');
+  assert.equal(await proPurchaseStatus(winWith(async () => [])), 'none', 'refunded / never bought: Play answers with no Pro');
+  assert.equal(await proPurchaseStatus(winWith(async () => [{ itemId: 'something_else' }])), 'none');
+  assert.equal(await proPurchaseStatus(winWith(async () => { throw new Error('offline'); })), 'unknown', 'an error never switches Pro off');
+  assert.equal(await proPurchaseStatus(winWith(async () => null)), 'unknown');
+  assert.equal(await proPurchaseStatus({}), 'unknown', 'no billing service (browser tab) never switches Pro off');
+  assert.equal(await hasProPurchase(winWith(async () => [{ itemId: PRO_SKU }])), true, 'hasProPurchase still works');
+});
+
+test('billing: app start-up sync switches Pro off only on a clear "none" (source check)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  assert.match(src, /status === 'none' && appState\.settings\.isPro\) \{\s*appState = updateSettings\(appState, \{ isPro: false \}\)/);
+  assert.doesNotMatch(src, /status === 'unknown'[^\n]*isPro: false/);
+});

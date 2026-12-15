@@ -1,6 +1,6 @@
 // Bonrapi — Main Application Controller (P0–P5)
 import { registerTranslations, t } from './lib/i18n.js';
-import { isPlayBillingAvailable, getProPrice, hasProPurchase, buyPro, acknowledgeOwned } from './lib/billing.js';
+import { isPlayBillingAvailable, getProPrice, hasProPurchase, proPurchaseStatus, buyPro, acknowledgeOwned } from './lib/billing.js';
 import { isReviewerCode } from './lib/reviewer.js';
 import { setDateLang, rp, avatarInitials, formatDateId } from './lib/format.js';
 import { formatLocalPhone as fmtPhone } from './lib/phone.js';
@@ -3831,9 +3831,15 @@ export async function initApp() {
     uiState.billingAvailable = await isPlayBillingAvailable();
     if (uiState.billingAvailable) {
       uiState.inPlayApp = true;
-      const [price, owned] = await Promise.all([getProPrice(), hasProPurchase()]);
+      const [price, status] = await Promise.all([getProPrice(), proPurchaseStatus()]);
       uiState.proPrice = price;
-      if (owned && !appState.settings.isPro) appState = updateSettings(appState, { isPro: true });
+      // Play is the only source of Pro: owned → on; Play answered and Pro is not there (refunded,
+      // revoked, never bought on this account) → off. No answer leaves Pro as it is.
+      if (status === 'owned' && !appState.settings.isPro) appState = updateSettings(appState, { isPro: true });
+      if (status === 'none' && appState.settings.isPro) {
+        appState = updateSettings(appState, { isPro: false });
+        trackPulse('pro_revoked');
+      }
       renderApp();
     }
   } catch {

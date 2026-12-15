@@ -171,7 +171,7 @@ test('reviewer: states and backups without the field still load (reviewerAccess 
 
   const { state } = parseBackup(JSON.stringify({ ...old, settings: { ...old.settings, isPro: true } }));
   assert.equal(state.settings.reviewerAccess, false);
-  assert.equal(state.settings.isPro, true, 'the purchase flag in old backups behaves as before');
+  assert.equal(state.settings.isPro, false, 'a Pro flag in an old backup no longer grants Pro (Duet review A1)');
 
   // v1 flat backup (no books[], no reviewerAccess)
   const v1 = parseBackup(JSON.stringify({ schemaVersion: 1, customers: [], debts: [], payments: [], settings: { tone: 'sopan' } }));
@@ -185,8 +185,8 @@ test('reviewer: the flag is not exported, a backup cannot grant it, and an impor
   // Export: the key is absent from the JSON, everything else is unchanged.
   const exported = JSON.parse(exportBackupJson(reviewerDevice));
   assert.equal('reviewerAccess' in exported.settings, false);
-  assert.equal(exported.settings.isPro, false);
-  assert.deepEqual({ ...exported.settings, reviewerAccess: true }, reviewerDevice.settings);
+  assert.equal('isPro' in exported.settings, false, 'the Play purchase flag is not exported either');
+  assert.deepEqual({ ...exported.settings, reviewerAccess: true, isPro: false }, reviewerDevice.settings);
   assert.equal(reviewerDevice.settings.reviewerAccess, true, 'exporting does not mutate the live state');
 
   // Import on another phone: no reviewer access arrives with the file.

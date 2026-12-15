@@ -5,9 +5,10 @@
 // v11 = 1.3 word-of-mouth release: link page footer, receipt QR, counter poster, nudges;
 // v12 = 2026-11-26 anonymous Pulse counts, pulse.js;
 // v14 = 2026-11-30 Pro tier tightening, Monthly Rekap PNG, bug fixes;
-// v15 = 2026-12-09 iPhone Add to Home Screen hint, ios-hint.js).
+// v15 = 2026-12-09 iPhone Add to Home Screen hint, ios-hint.js;
+// v17 = 2026-12-13 Duet review: backups never carry Pro, a refunded purchase switches Pro off).
 // The 'kilat-' prefix is plumbing and stays.
-const CACHE_NAME = 'kilat-shell-v16';
+const CACHE_NAME = 'kilat-shell-v17';
 
 const PRECACHE_ASSETS = [
   './',
